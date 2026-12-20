@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DEFAULT_FRAME_LUT, computeExpectedRevisionTag } from '../crypto-core.mjs';
+import { DEFAULT_FRAME_LUT, computeExpectedRequestTag } from '../crypto-core.mjs';
 
 function extractJsonTraceCandidates(value, out = []) {
   if (!value || typeof value !== 'object') return out;
@@ -36,9 +36,10 @@ export async function probeBackendApi(targetUrl, {
 
   for (let round = 0; round < rounds; round += 1) {
     const seed = `prb${crypto.randomBytes(4).toString('hex')}`;
-    const expectedTag = computeExpectedRevisionTag('req', seed, { lut });
-    const expectedFull = `${seed}-${expectedTag}`;
-    const expectedTimingPrefix = expectedTag.slice(0, 8);
+    const { anchorPart8, fullTag12 } = computeExpectedRequestTag(seed, { lut });
+    const expectedFull = `${seed}-${fullTag12}`;
+    const expectedAnchorPrefix = `${seed}-${anchorPart8}`;
+    const expectedTimingPrefix = anchorPart8;
 
     const response = await fetchImpl(targetUrl, {
       method,
@@ -60,9 +61,12 @@ export async function probeBackendApi(targetUrl, {
       // Non-JSON response is fine; header channels still work.
     }
 
-    const reqHeaderMatched = respReqId === expectedFull;
+    const matchesTrace = (val) => typeof val === 'string'
+      && (val === expectedFull || (/^[A-Za-z0-9._]{4,32}-[0-9a-f]{12}$/.test(val) && val.startsWith(expectedAnchorPrefix)));
+    const exactLutMatch = respReqId === expectedFull || bodyTraces.some((entry) => entry.value === expectedFull);
+    const reqHeaderMatched = matchesTrace(respReqId);
     const timingMatched = typeof respTiming === 'string' && respTiming.includes(expectedTimingPrefix);
-    const bodyMatched = bodyTraces.some((entry) => entry.value === expectedFull);
+    const bodyMatched = bodyTraces.some((entry) => matchesTrace(entry.value));
 
     if (reqHeaderMatched) headerRequestIdMatches += 1;
     if (timingMatched) serverTimingMatches += 1;
@@ -81,10 +85,12 @@ export async function probeBackendApi(targetUrl, {
         ...(timingMatched ? ['http-header:server-timing'] : []),
         ...(bodyMatched ? ['json-body:traceId'] : []),
       ],
+      lutBinding: exactLutMatch ? 'canonical-or-supplied-lut' : (reqHeaderMatched || timingMatched || bodyMatched ? 'rekeyed-custom-lut' : 'none'),
     });
   }
 
   const matchedRounds = trials.filter((t) => t.matchedChannels.length > 0).length;
+  const allExactLut = trials.length > 0 && trials.every((t) => t.lutBinding === 'canonical-or-supplied-lut');
   const recognized = matchedRounds === rounds && rounds > 0;
   return {
     recognized,
@@ -93,7 +99,7 @@ export async function probeBackendApi(targetUrl, {
       : matchedRounds > 0
         ? 'PARTIAL_CORRELATION'
         : 'NONE',
-    falsePositiveBound: recognized ? `2^-${rounds * 48}` : null,
+    falsePositiveBound: recognized ? `2^-${rounds * (allExactLut ? 48 : 32)}` : null,
     url: targetUrl,
     rounds,
     matchedRounds,

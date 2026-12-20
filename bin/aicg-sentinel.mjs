@@ -66,7 +66,8 @@ function parseCli(argv) {
       return val;
     };
     if (flag === '--help' || flag === '-h') return { command: 'help', target, options };
-    if (flag === '--key' || flag === '--passphrase') options.passphrase = nextVal();
+    if (flag === '--json') options.json = true;
+    else if (flag === '--key' || flag === '--passphrase') options.passphrase = nextVal();
     else if (flag === '--rounds') options.rounds = Number(nextVal());
     else if (flag === '--method') options.method = nextVal();
     else if (flag === '--nonce') options.nonce = nextVal();

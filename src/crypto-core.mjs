@@ -55,10 +55,27 @@ export function computeExpectedFrameChecksum(words = CANONICAL_ANCHOR_WORDS, lut
   return acc.toString(16).padStart(8, '0');
 }
 
+export function computeExpectedRequestTag(seed, {
+  anchorHex = CANONICAL_ANCHOR_HEX,
+  lut = DEFAULT_FRAME_LUT,
+} = {}) {
+  const lutDigest16 = sha256Hex(lut.join(',')).slice(0, 16);
+  const anchorPart8 = sha256Hex(`rt-req-v1:${anchorHex}:${seed}`).slice(0, 8);
+  const lutPart4 = sha256Hex(`rt-lut-v1:${anchorHex}:${lutDigest16}:${seed}`).slice(0, 4);
+  return {
+    anchorPart8,
+    lutPart4,
+    fullTag12: `${anchorPart8}${lutPart4}`,
+  };
+}
+
 export function computeExpectedRevisionTag(scope, subject, {
   anchorHex = CANONICAL_ANCHOR_HEX,
   lut = DEFAULT_FRAME_LUT,
 } = {}) {
+  if (scope === 'req') {
+    return computeExpectedRequestTag(subject, { anchorHex, lut }).fullTag12;
+  }
   const lutDigest16 = sha256Hex(lut.join(',')).slice(0, 16);
   return sha256Hex(`rt-rev-v1:${anchorHex}:${lutDigest16}:${scope}:${subject}`).slice(0, 12);
 }
