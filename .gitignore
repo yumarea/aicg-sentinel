@@ -1,0 +1,7 @@
+node_modules/
+local/
+reports/
+*.tgz
+.DS_Store
+.env
+.env.*
