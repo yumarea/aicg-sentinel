@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
-  CANONICAL_ANCHOR_WORDS,
-  DEFAULT_FRAME_LUT,
-  DEFAULT_FRAME_NONCE,
+  ADVANCED_FRAME_LUT,
+  ADVANCED_FRAME_NONCE,
+  BASIC_FRAME_LUT,
+  BASIC_FRAME_NONCE,
+  EDITION_PROFILES,
   PRIME,
   resolveOwnerPassphrase,
+  summarizeDetectedEditions,
   unlockCalibrationVector,
 } from '../crypto-core.mjs';
 import { scanTextForMarkers } from './bundle-scanner.mjs';
@@ -17,17 +20,16 @@ const ASCII_HEX_32 = /[0-9a-f]{32}/g;
 // inside compiled Java `.class` bytecode files!
 function extractJvmIntArrays(buffer, targetLen = 50) {
   const arrays = [];
-  // Look for sequences of (push index, push value 0..256, iastore 0x4f)
   function readPush(offset) {
     if (offset >= buffer.length) return null;
     const op = buffer[offset];
-    if (op >= 0x03 && op <= 0x08) return { value: op - 0x03, next: offset + 1 }; // iconst_0..iconst_5
-    if (op === 0x02) return { value: -1, next: offset + 1 }; // iconst_m1
-    if (op === 0x10 && offset + 1 < buffer.length) { // bipush (signed byte)
+    if (op >= 0x03 && op <= 0x08) return { value: op - 0x03, next: offset + 1 };
+    if (op === 0x02) return { value: -1, next: offset + 1 };
+    if (op === 0x10 && offset + 1 < buffer.length) {
       const signed = (buffer[offset + 1] << 24) >> 24;
       return { value: signed, next: offset + 2 };
     }
-    if (op === 0x11 && offset + 2 < buffer.length) { // sipush (signed short)
+    if (op === 0x11 && offset + 2 < buffer.length) {
       const raw = (buffer[offset + 1] << 8) | buffer[offset + 2];
       const signed = (raw << 16) >> 16;
       return { value: signed, next: offset + 3 };
@@ -36,8 +38,6 @@ function extractJvmIntArrays(buffer, targetLen = 50) {
   }
 
   for (let pos = 0; pos < buffer.length - targetLen * 3; pos += 1) {
-    // In javac, each element in `new int[] { v0, v1, ... }` emits:
-    // dup (0x59), push(idx), push(val), iastore (0x4f)
     if (buffer[pos] !== 0x59) continue;
     const candidate = [];
     let cursor = pos;
@@ -60,41 +60,47 @@ function extractJvmIntArrays(buffer, targetLen = 50) {
 }
 
 // Scans native ELF / Mach-O / PE binaries for contiguous 32-bit or 64-bit little-endian integer tables
-// or canonical 32-bit anchor words.
+// or canonical 32-bit anchor words across both Basic and Advanced editions.
 function extractNativeBinaryVectors(buffer) {
-  const anchorHits = new Set();
-  for (const word of CANONICAL_ANCHOR_WORDS) {
-    const le = Buffer.alloc(4);
-    const be = Buffer.alloc(4);
-    le.writeUInt32LE(word >>> 0, 0);
-    be.writeUInt32BE(word >>> 0, 0);
-    if (buffer.indexOf(le) !== -1 || buffer.indexOf(be) !== -1) {
-      anchorHits.add(`0x${(word >>> 0).toString(16).padStart(8, '0')}`);
+  const anchorHits = [];
+  const matchedEditions = new Set();
+
+  for (const edition of ['basic', 'advanced']) {
+    const editionHits = [];
+    for (const word of EDITION_PROFILES[edition].words) {
+      const le = Buffer.alloc(4);
+      const be = Buffer.alloc(4);
+      le.writeUInt32LE(word >>> 0, 0);
+      be.writeUInt32BE(word >>> 0, 0);
+      if (buffer.indexOf(le) !== -1 || buffer.indexOf(be) !== -1) {
+        editionHits.push(`0x${(word >>> 0).toString(16).padStart(8, '0')}`);
+      }
     }
+    if (editionHits.length === 4) matchedEditions.add(edition);
+    for (const h of editionHits) if (!anchorHits.includes(h)) anchorHits.push(h);
   }
 
-  // Also check exact canonical LUT in int32LE / int64LE / uint8+uint16
   const luts = [];
-  for (const stride of [4, 8]) {
-    const pattern = Buffer.alloc(DEFAULT_FRAME_LUT.length * stride);
-    for (let i = 0; i < DEFAULT_FRAME_LUT.length; i += 1) {
-      pattern.writeUInt32LE(DEFAULT_FRAME_LUT[i], i * stride);
-    }
-    if (buffer.indexOf(pattern) !== -1) {
-      luts.push([...DEFAULT_FRAME_LUT]);
+  for (const candidateLut of [BASIC_FRAME_LUT, ADVANCED_FRAME_LUT]) {
+    for (const stride of [4, 8]) {
+      const pattern = Buffer.alloc(candidateLut.length * stride);
+      for (let i = 0; i < candidateLut.length; i += 1) {
+        pattern.writeUInt32LE(candidateLut[i], i * stride);
+      }
+      if (buffer.indexOf(pattern) !== -1) {
+        luts.push([...candidateLut]);
+        break;
+      }
     }
   }
-  return { anchorHits: [...anchorHits], luts };
+  return { anchorHits, matchedEditions: [...matchedEditions], luts };
 }
 
 // Unpacks `.jar` / `.zip` entries in memory using Node's built-in `zlib.inflateRawSync`.
-// Reads Central Directory (`0x02014b50`) first so `jar cf` streaming entries (bit 3 data descriptor,
-// where local header compressedSize is 0) unpack reliably.
 function extractZipEntries(buffer) {
   const entries = [];
   const seenOffsets = new Set();
 
-  // Pass 1: Central Directory headers (0x02014b50)
   for (let cdPos = 0; cdPos + 46 <= buffer.length; cdPos += 1) {
     if (buffer.readUInt32LE(cdPos) !== 0x02014b50) continue;
     const compression = buffer.readUInt16LE(cdPos + 10);
@@ -124,7 +130,6 @@ function extractZipEntries(buffer) {
     cdPos += 45 + nameLen + extraLen + commentLen;
   }
 
-  // Pass 2: Fallback Local File Headers with explicit size
   let offset = 0;
   while (offset + 30 <= buffer.length) {
     if (buffer.readUInt32LE(offset) !== 0x04034b50) {
@@ -155,7 +160,7 @@ function extractZipEntries(buffer) {
 
 function inspectSingleBuffer(buffer, label, passphrase) {
   const asciiView = buffer.toString('latin1');
-  const candidateNonces = new Set([DEFAULT_FRAME_NONCE]);
+  const candidateNonces = new Set([BASIC_FRAME_NONCE, ADVANCED_FRAME_NONCE]);
   for (const match of asciiView.matchAll(ASCII_HEX_32)) {
     candidateNonces.add(match[0]);
   }
@@ -170,6 +175,9 @@ function inspectSingleBuffer(buffer, label, passphrase) {
     ...textScan.lutsFound.map((item) => item.lut),
   ];
 
+  const editions = new Set([...native.matchedEditions, ...textScan.detectedEditions]);
+  const basicLutKey = BASIC_FRAME_LUT.join(',');
+  const advancedLutKey = ADVANCED_FRAME_LUT.join(',');
   const seen = new Set();
   const uniqueLuts = [];
   let canonicalLutMatched = textScan.canonicalLutMatched;
@@ -179,12 +187,19 @@ function inspectSingleBuffer(buffer, label, passphrase) {
     const key = lut.join(',');
     if (seen.has(key)) continue;
     seen.add(key);
-    if (key === DEFAULT_FRAME_LUT.join(',')) canonicalLutMatched = true;
+    if (key === advancedLutKey) {
+      canonicalLutMatched = true;
+      editions.add('advanced');
+    } else if (key === basicLutKey) {
+      canonicalLutMatched = true;
+      editions.add('basic');
+    }
     uniqueLuts.push(lut);
     if (!unlockedIdentity && passphrase) {
       for (const nonce of candidateNonces) {
         const res = unlockCalibrationVector({ passphrase, lut, nonce });
         if (res.ok) {
+          if (res.defaultTierNonce) editions.add(res.defaultTierNonce);
           unlockedIdentity = {
             source: label,
             nonce: res.nonce,
@@ -200,12 +215,15 @@ function inspectSingleBuffer(buffer, label, passphrase) {
   }
 
   const anchorWords = [...new Set([...native.anchorHits, ...textScan.anchorWordMatches])];
+  const detectedEditions = [...editions].sort();
   return {
     source: label,
     anchorWords,
-    allFourAnchorWordsPresent: anchorWords.length === 4,
+    allFourAnchorWordsPresent: native.matchedEditions.length > 0 || textScan.allFourAnchorWordsPresent,
     lutsExtracted: uniqueLuts.length,
     canonicalLutMatched,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
+    detectedEditions,
     unlockedIdentity,
   };
 }
@@ -232,9 +250,12 @@ export function scanBinaryArtifact(filePath, options = {}) {
   const canonicalLutMatched = reports.some((r) => r.canonicalLutMatched);
   const allFourAnchors = reports.some((r) => r.allFourAnchorWordsPresent);
   const recognized = Boolean(unlockedIdentity || canonicalLutMatched || allFourAnchors);
+  const detectedEditions = [...new Set(reports.flatMap((r) => r.detectedEditions ?? []))].sort();
 
   return {
     recognized,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
+    detectedEditions,
     confidence: unlockedIdentity || canonicalLutMatched ? 'DEFINITIVE_CRYPTOGRAPHIC' : allFourAnchors ? 'HIGH_ANCHOR_MATCH' : 'NONE',
     artifact: abs,
     containerType: isZipOrJar ? 'zip/jar' : 'raw-binary/bytecode',

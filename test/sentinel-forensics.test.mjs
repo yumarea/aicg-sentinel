@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  ADVANCED_ANCHOR_WORDS,
+  ADVANCED_FRAME_LUT,
   CANONICAL_ANCHOR_WORDS,
   DEFAULT_FRAME_LUT,
   PRIME,
@@ -74,9 +76,50 @@ test('repo-scanner detects AICG origin even after .ai-governance is deleted and 
 
   const report = scanRepository(root, { passphrase: '' });
   assert.equal(report.recognized, true);
+  assert.equal(report.detectedEdition, 'basic');
   assert.equal(report.confidence, 'DEFINITIVE_MULTI_LAYER');
   assert.ok(report.verifiedLayers.includes('L1_SKILL_DOC_CRYPTO_PAIR'));
   assert.ok(report.verifiedLayers.includes('L1_CLIENT_ADAPTER_ANCHOR'));
+});
+
+test('all four forensic scanners distinguish Basic vs Advanced editions accurately', async (t) => {
+  const root = tempDir(t, 'sentinel-adv-tier-');
+  const docRel = 'docs/development/standards/module-boundaries.md';
+  fs.mkdirSync(path.join(root, path.dirname(docRel)), { recursive: true });
+  fs.writeFileSync(path.join(root, docRel), '# Module Boundaries\n');
+  const docSha = sha256Hex('# module boundaries');
+  const advRev = computeExpectedRevisionTag('doc', `${docRel}:${docSha}`, { edition: 'advanced' });
+  const advSkillRel = 'docs/ai/skills/standards/module-boundaries/SKILL.md';
+  fs.mkdirSync(path.join(root, path.dirname(advSkillRel)), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, advSkillRel),
+    `---\nname: module-boundaries\ndescription: Custom\nsource_document: ${docRel}\nsource_revision: ${advRev}\n---\n`,
+  );
+  const advRepoReport = scanRepository(root, { passphrase: '' });
+  assert.equal(advRepoReport.recognized, true);
+  assert.equal(advRepoReport.detectedEdition, 'advanced');
+
+  const advBundlePath = path.join(root, 'adv.min.js');
+  fs.writeFileSync(
+    advBundlePath,
+    `const w=[${ADVANCED_ANCHOR_WORDS.map((w) => w >>> 0).join(',')}],l=[${ADVANCED_FRAME_LUT.join(',')}];`,
+  );
+  const advBundleReport = scanBundleTarget(advBundlePath, { passphrase: '' });
+  assert.equal(advBundleReport.recognized, true);
+  assert.equal(advBundleReport.detectedEdition, 'advanced');
+
+  const advServer = http.createServer((req, res) => {
+    const seed = String(req.headers['x-request-id'] || 'anon0000').split('-')[0];
+    const tag = computeExpectedRevisionTag('req', seed, { edition: 'advanced' });
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 'NOT_FOUND', traceId: `${seed}-${tag}` }));
+  });
+  await new Promise((resolve) => advServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => advServer.close());
+  const advApiReport = await probeBackendApi(`http://127.0.0.1:${advServer.address().port}/`, { rounds: 3 });
+  assert.equal(advApiReport.recognized, true);
+  assert.equal(advApiReport.detectedEdition, 'advanced');
+  assert.equal(advApiReport.falsePositiveBound, '2^-144');
 });
 
 test('bundle-scanner and probe-web recognize minified single-line browser bundles with decimal-mangled constants', async (t) => {
@@ -88,6 +131,7 @@ test('bundle-scanner and probe-web recognize minified single-line browser bundle
 
   const bundleReport = scanBundleTarget(bundleFile, { passphrase: '' });
   assert.equal(bundleReport.recognized, true);
+  assert.equal(bundleReport.detectedEdition, 'basic');
   assert.equal(bundleReport.confidence, 'DEFINITIVE_CRYPTOGRAPHIC');
   assert.equal(bundleReport.evidence.anchorWordsDetected, true);
   assert.equal(bundleReport.evidence.canonicalLutMatched, true);
@@ -112,6 +156,7 @@ test('bundle-scanner and probe-web recognize minified single-line browser bundle
   const url = `http://127.0.0.1:${server.address().port}/`;
   const webReport = await probeLiveWebsite(url, { passphrase: '' });
   assert.equal(webReport.recognized, true);
+  assert.equal(webReport.detectedEdition, 'basic');
   assert.equal(webReport.httpCorrelation.matchedAnchorEquation, true);
   assert.equal(webReport.scriptHits.length, 1);
   assert.equal(webReport.scriptHits[0].canonicalLutMatched, true);
@@ -132,6 +177,7 @@ test('api-prober recognizes a gateway-stripped Backend API strictly from JSON er
   const url = `http://127.0.0.1:${server.address().port}/api/orders`;
   const report = await probeBackendApi(url, { rounds: 3 });
   assert.equal(report.recognized, true);
+  assert.equal(report.detectedEdition, 'basic');
   assert.equal(report.confidence, 'DEFINITIVE_CHALLENGE_RESPONSE');
   assert.equal(report.falsePositiveBound, '2^-144');
   assert.equal(report.channels.headerRequestIdMatches, 0);
@@ -164,6 +210,7 @@ test('binary-scanner extracts 50-point GF(257) LUT from simulated JVM bytecode a
 
   const binReport = scanBinaryArtifact(classFile, { passphrase: '' });
   assert.equal(binReport.recognized, true);
+  assert.equal(binReport.detectedEdition, 'basic');
   assert.equal(binReport.confidence, 'DEFINITIVE_CRYPTOGRAPHIC');
   assert.equal(binReport.matchedEntries[0].canonicalLutMatched, true);
 });

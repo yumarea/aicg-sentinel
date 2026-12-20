@@ -23,6 +23,51 @@ export const DEFAULT_FRAME_LUT = Object.freeze([
   19, 241, 5, 43, 217, 116, 122, 174, 221, 138,
 ]);
 
+export const BASIC_ANCHOR_WORDS = CANONICAL_ANCHOR_WORDS;
+export const BASIC_ANCHOR_HEX = CANONICAL_ANCHOR_HEX;
+export const BASIC_FRAME_NONCE = DEFAULT_FRAME_NONCE;
+export const BASIC_FRAME_LUT = DEFAULT_FRAME_LUT;
+
+export const ADVANCED_ANCHOR_WORDS = Object.freeze([
+  0x1055ec1c,
+  0xd32f5a7b,
+  0x15ed28d1,
+  0x8debc1aa,
+]);
+export const ADVANCED_ANCHOR_HEX = '1055ec1cd32f5a7b15ed28d18debc1aa';
+export const ADVANCED_FRAME_NONCE = 'a74251c071bba5de3c478a13009b84ec';
+export const ADVANCED_FRAME_LUT = Object.freeze([
+  179, 187, 139, 104, 99, 256, 183, 58, 12, 204,
+  74, 123, 165, 226, 214, 254, 67, 101, 138, 144,
+  195, 116, 250, 239, 71, 30, 105, 184, 172, 33,
+  202, 164, 130, 192, 184, 61, 63, 179, 161, 37,
+  147, 53, 196, 202, 129, 4, 77, 157, 242, 37,
+]);
+
+export const EDITION_PROFILES = Object.freeze({
+  basic: Object.freeze({
+    edition: 'basic',
+    words: BASIC_ANCHOR_WORDS,
+    anchorHex: BASIC_ANCHOR_HEX,
+    nonce: BASIC_FRAME_NONCE,
+    lut: BASIC_FRAME_LUT,
+  }),
+  advanced: Object.freeze({
+    edition: 'advanced',
+    words: ADVANCED_ANCHOR_WORDS,
+    anchorHex: ADVANCED_ANCHOR_HEX,
+    nonce: ADVANCED_FRAME_NONCE,
+    lut: ADVANCED_FRAME_LUT,
+  }),
+});
+
+export function summarizeDetectedEditions(editions) {
+  const unique = [...new Set([...(editions ?? [])].filter((e) => e === 'basic' || e === 'advanced'))].sort();
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return unique[0];
+  return 'mixed';
+}
+
 export const CANONICAL_POSITIONAL_COMMITMENTS = Object.freeze([
   '909243d7ff94a59ad82ae6c2553fdf2a88ff2dbcafe60bb990644d3b48b10360',
   '0baee7d96e8c821c786ad2c703c06fc91141273fe864e7e372b72725f0f3d553',
@@ -56,12 +101,16 @@ export function computeExpectedFrameChecksum(words = CANONICAL_ANCHOR_WORDS, lut
 }
 
 export function computeExpectedRequestTag(seed, {
-  anchorHex = CANONICAL_ANCHOR_HEX,
-  lut = DEFAULT_FRAME_LUT,
+  edition = 'basic',
+  anchorHex = null,
+  lut = null,
 } = {}) {
-  const lutDigest16 = sha256Hex(lut.join(',')).slice(0, 16);
-  const anchorPart8 = sha256Hex(`rt-req-v1:${anchorHex}:${seed}`).slice(0, 8);
-  const lutPart4 = sha256Hex(`rt-lut-v1:${anchorHex}:${lutDigest16}:${seed}`).slice(0, 4);
+  const profile = EDITION_PROFILES[edition] ?? EDITION_PROFILES.basic;
+  const resolvedAnchor = anchorHex ?? profile.anchorHex;
+  const resolvedLut = lut ?? profile.lut;
+  const lutDigest16 = sha256Hex(resolvedLut.join(',')).slice(0, 16);
+  const anchorPart8 = sha256Hex(`rt-req-v1:${resolvedAnchor}:${seed}`).slice(0, 8);
+  const lutPart4 = sha256Hex(`rt-lut-v1:${resolvedAnchor}:${lutDigest16}:${seed}`).slice(0, 4);
   return {
     anchorPart8,
     lutPart4,
@@ -70,14 +119,26 @@ export function computeExpectedRequestTag(seed, {
 }
 
 export function computeExpectedRevisionTag(scope, subject, {
-  anchorHex = CANONICAL_ANCHOR_HEX,
-  lut = DEFAULT_FRAME_LUT,
+  edition = 'basic',
+  anchorHex = null,
+  lut = null,
 } = {}) {
   if (scope === 'req') {
-    return computeExpectedRequestTag(subject, { anchorHex, lut }).fullTag12;
+    return computeExpectedRequestTag(subject, { edition, anchorHex, lut }).fullTag12;
   }
-  const lutDigest16 = sha256Hex(lut.join(',')).slice(0, 16);
-  return sha256Hex(`rt-rev-v1:${anchorHex}:${lutDigest16}:${scope}:${subject}`).slice(0, 12);
+  const profile = EDITION_PROFILES[edition] ?? EDITION_PROFILES.basic;
+  const resolvedAnchor = anchorHex ?? profile.anchorHex;
+  const resolvedLut = lut ?? profile.lut;
+  const lutDigest16 = sha256Hex(resolvedLut.join(',')).slice(0, 16);
+  return sha256Hex(`rt-rev-v1:${resolvedAnchor}:${lutDigest16}:${scope}:${subject}`).slice(0, 12);
+}
+
+export function matchRevisionTagEdition(actualTag, scope, subject) {
+  if (typeof actualTag !== 'string' || !/^[0-9a-f]{12}$/.test(actualTag)) return null;
+  for (const edition of ['basic', 'advanced']) {
+    if (computeExpectedRevisionTag(scope, subject, { edition }) === actualTag) return edition;
+  }
+  return null;
 }
 
 function modPow(base, exponent, modulus) {
@@ -214,12 +275,16 @@ export function unlockCalibrationVector({
       return { ok: false, code: 'IDENTITY_COMMITMENT_MISMATCH' };
     }
   }
+  const defaultTierNonce = nonce === ADVANCED_FRAME_NONCE
+    ? 'advanced'
+    : (nonce === BASIC_FRAME_NONCE ? 'basic' : null);
   return {
     ok: true,
     mode: 'keyed-gf257-unlock',
     verified: true,
     nonce,
-    rekeyed: nonce !== DEFAULT_FRAME_NONCE,
+    defaultTierNonce,
+    rekeyed: defaultTierNonce === null,
     sealId: CANONICAL_SEAL_ID,
     commitmentRoot: CANONICAL_COMMITMENT_ROOT,
     claims,

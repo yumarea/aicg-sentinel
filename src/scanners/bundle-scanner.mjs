@@ -1,25 +1,40 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  CANONICAL_ANCHOR_WORDS,
-  DEFAULT_FRAME_LUT,
-  DEFAULT_FRAME_NONCE,
+  ADVANCED_FRAME_LUT,
+  ADVANCED_FRAME_NONCE,
+  BASIC_FRAME_LUT,
+  BASIC_FRAME_NONCE,
+  EDITION_PROFILES,
   PRIME,
   computeExpectedFrameChecksum,
-  computeExpectedRevisionTag,
+  computeExpectedRequestTag,
   resolveOwnerPassphrase,
+  summarizeDetectedEditions,
   unlockCalibrationVector,
 } from '../crypto-core.mjs';
 
-const ANCHOR_TOKEN_PATTERNS = CANONICAL_ANCHOR_WORDS.map((word) => {
-  const unsigned = word >>> 0;
-  const signed = word | 0;
-  const hex = unsigned.toString(16).padStart(8, '0');
-  return {
-    hex,
-    regex: new RegExp(`(?:0x${hex}|\\b${unsigned}\\b|(?<!\\d)${signed}\\b)`, 'i'),
-  };
-});
+function buildAnchorPatterns(words) {
+  return words.map((word) => {
+    const unsigned = word >>> 0;
+    const signed = word | 0;
+    const hex = unsigned.toString(16).padStart(8, '0');
+    return {
+      hex,
+      regex: new RegExp(`(?:0x${hex}|\\b${unsigned}\\b|(?<!\\d)${signed}\\b)`, 'i'),
+    };
+  });
+}
+
+const ANCHOR_PATTERNS_BY_EDITION = {
+  basic: buildAnchorPatterns(EDITION_PROFILES.basic.words),
+  advanced: buildAnchorPatterns(EDITION_PROFILES.advanced.words),
+};
+
+const CANONICAL_DOM_FRAMES = {
+  basic: computeExpectedFrameChecksum(EDITION_PROFILES.basic.words, BASIC_FRAME_LUT),
+  advanced: computeExpectedFrameChecksum(EDITION_PROFILES.advanced.words, ADVANCED_FRAME_LUT),
+};
 
 const ARRAY_50_REGEX = /(?:\[|\{|\()\s*(\d{1,3}(?:\s*,\s*\d{1,3}){49})\s*,?\s*(?:\]|\}|\))/g;
 const HEX_32_REGEX = /\b([0-9a-f]{32})\b/g;
@@ -33,33 +48,51 @@ export function scanTextForMarkers(text, {
     return {
       source: sourceLabel,
       anchorWordMatches: [],
+      allFourAnchorWordsPresent: false,
       domFrameTags: [],
       lutsFound: [],
       canonicalLutMatched: false,
+      detectedEditions: [],
+      detectedEdition: null,
       unlockedIdentity: null,
     };
   }
 
-  const anchorWordMatches = ANCHOR_TOKEN_PATTERNS
+  const basicAnchors = ANCHOR_PATTERNS_BY_EDITION.basic
+    .filter((entry) => entry.regex.test(text))
+    .map((entry) => `0x${entry.hex}`);
+  const advancedAnchors = ANCHOR_PATTERNS_BY_EDITION.advanced
     .filter((entry) => entry.regex.test(text))
     .map((entry) => `0x${entry.hex}`);
 
+  const editions = new Set();
+  if (basicAnchors.length === 4) editions.add('basic');
+  if (advancedAnchors.length === 4) editions.add('advanced');
+  const anchorWordMatches = [...new Set([...basicAnchors, ...advancedAnchors])];
+
   const domFrameTags = [];
-  const expectedChecksum = computeExpectedFrameChecksum();
   for (const match of text.matchAll(DATA_FRAME_REGEX)) {
+    const tag = match[1].toLowerCase();
+    const editionMatch = tag === CANONICAL_DOM_FRAMES.advanced
+      ? 'advanced'
+      : (tag === CANONICAL_DOM_FRAMES.basic ? 'basic' : null);
+    if (editionMatch) editions.add(editionMatch);
     domFrameTags.push({
-      tag: match[1].toLowerCase(),
-      matchesCanonical: match[1].toLowerCase() === expectedChecksum,
+      tag,
+      matchesCanonical: Boolean(editionMatch),
+      ...(editionMatch ? { edition: editionMatch } : {}),
     });
   }
 
-  const candidateNonces = new Set([DEFAULT_FRAME_NONCE]);
+  const candidateNonces = new Set([BASIC_FRAME_NONCE, ADVANCED_FRAME_NONCE]);
   for (const match of text.matchAll(HEX_32_REGEX)) {
     candidateNonces.add(match[1]);
   }
 
   const lutsFound = [];
   const seenLuts = new Set();
+  const basicLutKey = BASIC_FRAME_LUT.join(',');
+  const advancedLutKey = ADVANCED_FRAME_LUT.join(',');
   let canonicalLutMatched = false;
   let unlockedIdentity = null;
 
@@ -70,8 +103,13 @@ export function scanTextForMarkers(text, {
     if (seenLuts.has(key)) continue;
     seenLuts.add(key);
 
-    const isCanonical = key === DEFAULT_FRAME_LUT.join(',');
-    if (isCanonical) canonicalLutMatched = true;
+    const matchedCanonicalEdition = key === advancedLutKey
+      ? 'advanced'
+      : (key === basicLutKey ? 'basic' : null);
+    if (matchedCanonicalEdition) {
+      canonicalLutMatched = true;
+      editions.add(matchedCanonicalEdition);
+    }
 
     let unlocked = null;
     if (passphrase) {
@@ -79,16 +117,23 @@ export function scanTextForMarkers(text, {
         const attempt = unlockCalibrationVector({ passphrase, lut: nums, nonce });
         if (attempt.ok) {
           unlocked = attempt;
+          if (attempt.defaultTierNonce) editions.add(attempt.defaultTierNonce);
           if (!unlockedIdentity) unlockedIdentity = attempt;
           break;
         }
       }
     }
 
+    const checksumEdition = matchedCanonicalEdition
+      ?? unlocked?.defaultTierNonce
+      ?? (advancedAnchors.length === 4 && basicAnchors.length < 4 ? 'advanced' : (basicAnchors.length === 4 ? 'basic' : 'basic'));
+    const checksumWords = (EDITION_PROFILES[checksumEdition] ?? EDITION_PROFILES.basic).words;
+
     lutsFound.push({
       source: sourceLabel,
-      isCanonicalDefault: isCanonical,
-      checksum: computeExpectedFrameChecksum(CANONICAL_ANCHOR_WORDS, nums),
+      isCanonicalDefault: Boolean(matchedCanonicalEdition),
+      ...(matchedCanonicalEdition ? { edition: matchedCanonicalEdition } : {}),
+      checksum: computeExpectedFrameChecksum(checksumWords, nums),
       unlocked: unlocked ? {
         nonce: unlocked.nonce,
         rekeyed: unlocked.rekeyed,
@@ -100,13 +145,16 @@ export function scanTextForMarkers(text, {
     });
   }
 
+  const detectedEditions = [...editions].sort();
   return {
     source: sourceLabel,
     anchorWordMatches,
-    allFourAnchorWordsPresent: anchorWordMatches.length === 4,
+    allFourAnchorWordsPresent: basicAnchors.length === 4 || advancedAnchors.length === 4,
     domFrameTags,
     lutsFound,
     canonicalLutMatched,
+    detectedEditions,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
     unlockedIdentity: unlockedIdentity ? {
       source: sourceLabel,
       nonce: unlockedIdentity.nonce,
@@ -142,6 +190,7 @@ export function scanBundleTarget(targetPath, options = {}) {
   }
 
   const hits = [];
+  const editions = new Set();
   let unlockedIdentity = null;
   let canonicalLutMatched = false;
   let anchorWordsDetected = false;
@@ -152,6 +201,7 @@ export function scanBundleTarget(targetPath, options = {}) {
     if (buf.length > 8 * 1024 * 1024 || buf.includes(0)) continue;
     const rel = stat.isDirectory() ? path.relative(abs, file).split(path.sep).join('/') : path.basename(file);
     const report = scanTextForMarkers(buf.toString('utf8'), { sourceLabel: rel, passphrase });
+    for (const ed of report.detectedEditions) editions.add(ed);
     if (
       report.anchorWordMatches.length > 0
       || report.lutsFound.length > 0
@@ -163,6 +213,7 @@ export function scanBundleTarget(targetPath, options = {}) {
         domFrameTags: report.domFrameTags,
         lutCount: report.lutsFound.length,
         canonicalLutMatched: report.canonicalLutMatched,
+        detectedEdition: report.detectedEdition,
         unlockedIdentity: report.unlockedIdentity,
       });
     }
@@ -173,8 +224,11 @@ export function scanBundleTarget(targetPath, options = {}) {
   }
 
   const recognized = Boolean(unlockedIdentity || canonicalLutMatched || anchorWordsDetected || domFrameMatched);
+  const detectedEditions = [...editions].sort();
   return {
     recognized,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
+    detectedEditions,
     confidence: unlockedIdentity || canonicalLutMatched ? 'DEFINITIVE_CRYPTOGRAPHIC' : anchorWordsDetected ? 'HIGH_ANCHOR_MATCH' : domFrameMatched ? 'MEDIUM_DOM_FRAME' : 'NONE',
     target: abs,
     filesScanned: files.length,
@@ -199,10 +253,21 @@ export async function probeLiveWebsite(targetUrl, options = {}) {
 
   const reqHeader = pageRes.headers.get('x-request-id') ?? '';
   const timingHeader = pageRes.headers.get('server-timing') ?? '';
-  const expectedTag = computeExpectedRevisionTag('req', seed);
-  const headerCorrelated = reqHeader === `${seed}-${expectedTag}` || timingHeader.includes(`desc="${expectedTag.slice(0, 8)}"`);
+  const editions = new Set();
+  let headerCorrelated = false;
+  for (const edition of ['basic', 'advanced']) {
+    const { anchorPart8, fullTag12 } = computeExpectedRequestTag(seed, { edition });
+    const matched = reqHeader === `${seed}-${fullTag12}`
+      || (/^[A-Za-z0-9._]{4,32}-[0-9a-f]{12}$/.test(reqHeader) && reqHeader.startsWith(`${seed}-${anchorPart8}`))
+      || timingHeader.includes(`desc="${anchorPart8}"`);
+    if (matched) {
+      headerCorrelated = true;
+      editions.add(edition);
+    }
+  }
 
   const htmlScan = scanTextForMarkers(html, { sourceLabel: targetUrl, passphrase });
+  for (const ed of htmlScan.detectedEditions) editions.add(ed);
   const scriptUrls = new Set();
   for (const match of html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/gi)) {
     try {
@@ -211,7 +276,7 @@ export async function probeLiveWebsite(targetUrl, options = {}) {
       // Ignore malformed script URLs
     }
   }
-  // Also follow relative ES module imports inside entry scripts (1 hop, up to 12 scripts)
+  // Also follow relative ES module imports inside entry scripts (1 hop, up to 16 scripts)
   const visitedScripts = new Set();
   const queue = [...scriptUrls].slice(0, 12);
   const scriptReports = [];
@@ -228,11 +293,13 @@ export async function probeLiveWebsite(targetUrl, options = {}) {
       if (!res.ok) continue;
       const jsText = await res.text();
       const scan = scanTextForMarkers(jsText, { sourceLabel: scriptUrl, passphrase });
+      for (const ed of scan.detectedEditions) editions.add(ed);
       if (scan.anchorWordMatches.length > 0 || scan.lutsFound.length > 0) {
         scriptReports.push({
           url: scriptUrl,
           anchorWordMatches: scan.anchorWordMatches,
           canonicalLutMatched: scan.canonicalLutMatched,
+          detectedEdition: scan.detectedEdition,
           unlockedIdentity: scan.unlockedIdentity,
         });
       }
@@ -251,8 +318,11 @@ export async function probeLiveWebsite(targetUrl, options = {}) {
 
   const domFrameMatched = htmlScan.domFrameTags.some((d) => d.matchesCanonical);
   const recognized = Boolean(unlockedIdentity || canonicalLutMatched || anchorWordsDetected || headerCorrelated || domFrameMatched);
+  const detectedEditions = [...editions].sort();
   return {
     recognized,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
+    detectedEditions,
     confidence: unlockedIdentity || canonicalLutMatched || headerCorrelated ? 'DEFINITIVE_CRYPTOGRAPHIC' : anchorWordsDetected ? 'HIGH_ANCHOR_MATCH' : domFrameMatched ? 'MEDIUM_DOM_FRAME' : 'NONE',
     url: targetUrl,
     httpCorrelation: {

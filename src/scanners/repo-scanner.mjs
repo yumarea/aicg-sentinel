@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  computeExpectedRevisionTag,
+  matchRevisionTagEdition,
   resolveOwnerPassphrase,
   sha256Hex,
+  summarizeDetectedEditions,
 } from '../crypto-core.mjs';
 import { scanTextForMarkers } from './bundle-scanner.mjs';
 
@@ -60,6 +61,7 @@ export function scanRepository(targetRoot, options = {}) {
     structuralSignals: [],
   };
   const layer3And4CodeHits = [];
+  const editions = new Set();
   let unlockedIdentity = null;
   let canonicalLutMatched = false;
   let anchorWordsDetected = false;
@@ -80,23 +82,26 @@ export function scanRepository(targetRoot, options = {}) {
         if (parsed && typeof parsed === 'object') {
           if (typeof parsed.baselineRevision === 'string' && Array.isArray(parsed.files)) {
             const vec = parsed.files.map((f) => `${f.path}:${f.sha256}`).sort().join('|');
-            const expected = computeExpectedRevisionTag('manifest', `${parsed.schemaVersion}:${parsed.templateVersion}:${vec}`);
-            if (parsed.baselineRevision === expected) {
+            const edition = matchRevisionTagEdition(parsed.baselineRevision, 'manifest', `${parsed.schemaVersion}:${parsed.templateVersion}:${vec}`);
+            if (edition) {
               layer1Governance.manifestAnchorVerified = true;
+              editions.add(edition);
             }
           }
           if (typeof parsed.snapshotRevision === 'string' && Array.isArray(parsed.skills) && typeof parsed.reviewedAt === 'string') {
             const ids = parsed.skills.map((s) => s.id).join(',');
-            const expected = computeExpectedRevisionTag('standards', `${parsed.reviewedAt}:${ids}`);
-            if (parsed.snapshotRevision === expected) {
+            const edition = matchRevisionTagEdition(parsed.snapshotRevision, 'standards', `${parsed.reviewedAt}:${ids}`);
+            if (edition) {
               layer1Governance.standardsAnchorVerified = true;
+              editions.add(edition);
             }
           }
           if (typeof parsed.profileRevision === 'string' && Array.isArray(parsed.packs)) {
             const ids = parsed.packs.map((p) => p.id).join(',');
-            const expected = computeExpectedRevisionTag('stacks', ids);
-            if (parsed.profileRevision === expected) {
+            const edition = matchRevisionTagEdition(parsed.profileRevision, 'stacks', ids);
+            if (edition) {
               layer1Governance.stackProfileAnchorVerified = true;
+              editions.add(edition);
             }
           }
         }
@@ -113,12 +118,14 @@ export function scanRepository(targetRoot, options = {}) {
         if (docAbs.startsWith(absRoot) && fs.existsSync(docAbs) && fs.statSync(docAbs).isFile()) {
           const docText = fs.readFileSync(docAbs, 'utf8');
           const skeletonSha = sha256Hex(headingSkeleton(docText));
-          const expected = computeExpectedRevisionTag('doc', `${fm.source_document}:${skeletonSha}`);
-          if (fm.source_revision === expected) {
+          const edition = matchRevisionTagEdition(fm.source_revision, 'doc', `${fm.source_document}:${skeletonSha}`);
+          if (edition) {
+            editions.add(edition);
             layer1Governance.verifiedSkillDocs.push({
               skillPath: rel,
               sourceDocument: fm.source_document,
               revision: fm.source_revision,
+              edition,
             });
           }
         }
@@ -126,12 +133,14 @@ export function scanRepository(targetRoot, options = {}) {
       if (fm?.adapter_revision && fm?.name) {
         const canonMatch = /Read the complete Skill at `([^`]+)`/.exec(text);
         if (canonMatch) {
-          const expected = computeExpectedRevisionTag('adapter', `${canonMatch[1]}:${fm.name}`);
-          if (fm.adapter_revision === expected) {
+          const edition = matchRevisionTagEdition(fm.adapter_revision, 'adapter', `${canonMatch[1]}:${fm.name}`);
+          if (edition) {
+            editions.add(edition);
             layer1Governance.verifiedClientAdapters.push({
               adapterPath: rel,
               canonicalTarget: canonMatch[1],
               revision: fm.adapter_revision,
+              edition,
             });
           }
         }
@@ -146,12 +155,14 @@ export function scanRepository(targetRoot, options = {}) {
     // 4. Scan code/assets for 32-bit anchor constants & 50-point GF(257) calibration LUT
     if (/\.(?:m?js|cjs|ts|tsx|jsx|py|go|java|html?)$/i.test(rel)) {
       const markerReport = scanTextForMarkers(text, { sourceLabel: rel, passphrase });
+      for (const ed of markerReport.detectedEditions) editions.add(ed);
       if (markerReport.anchorWordMatches.length > 0 || markerReport.lutsFound.length > 0) {
         layer3And4CodeHits.push({
           file: rel,
           anchorWordMatches: markerReport.anchorWordMatches,
           lutCount: markerReport.lutsFound.length,
           canonicalLutMatched: markerReport.canonicalLutMatched,
+          detectedEdition: markerReport.detectedEdition,
           unlockedIdentity: markerReport.unlockedIdentity,
         });
       }
@@ -183,8 +194,11 @@ export function scanRepository(targetRoot, options = {}) {
   }
 
   const recognized = verifiedLayers.length > 0;
+  const detectedEditions = [...editions].sort();
   return {
     recognized,
+    detectedEdition: summarizeDetectedEditions(detectedEditions),
+    detectedEditions,
     confidence: verifiedLayers.length >= 2 || unlockedIdentity
       ? 'DEFINITIVE_MULTI_LAYER'
       : verifiedLayers.length === 1
