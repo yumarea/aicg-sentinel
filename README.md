@@ -1,6 +1,15 @@
-# `@aicg/sentinel` — Private Multi-Layer Recognition & Forensics Toolkit
+# `aicg-sentinel` — Multi-Layer Recognition & Forensics Toolkit
 
 Standalone, zero-dependency Node.js (>= 22) verification and forensics engine physically isolated from `ai-code-governance` and `@aicg/advanced`.
+
+## Installation
+
+```sh
+npm install --save-dev aicg-sentinel
+npx aicg-sentinel --help
+```
+
+Use only on your own projects and systems you have permission to inspect. Keep keys outside the package directory.
 
 ## Architecture & Anti-Counterfeiting Layers
 

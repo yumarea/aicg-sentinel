@@ -1,18 +1,30 @@
 {
-  "name": "@aicg/sentinel",
+  "name": "aicg-sentinel",
   "version": "1.0.0",
-  "private": true,
   "license": "UNLICENSED",
   "description": "Isolated multi-layer AICG provenance recognition, black-box API probing, minified bundle extraction, and bytecode forensics toolkit.",
   "type": "module",
   "exports": "./src/index.mjs",
   "bin": {
-    "aicg-sentinel": "./bin/aicg-sentinel.mjs"
+    "aicg-sentinel": "bin/aicg-sentinel.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=22"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yumarea/aicg-sentinel.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }
