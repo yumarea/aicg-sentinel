@@ -1,19 +1,23 @@
-# `aicg-sentinel` — Multi-Layer Recognition & Forensics Toolkit
+# AICG Sentinel
 
-Standalone, zero-dependency Node.js (>= 22) verification and forensics engine physically isolated from `ai-code-governance` and `@aicg/advanced`.
+Check whether a repository you maintain contains verifiable traces of AI Code Governance (AICG). Sentinel reads project files and reports the evidence it found, including governance files, Skill documents and client instructions. It can also inspect local build artifacts.
 
-## Installation
+## Check a repository
+
+Use Node.js 22 or later. Install Sentinel in your project and run it from the repository root. It works independently of the AICG CLI.
 
 ```sh
 npm install --save-dev aicg-sentinel
-npx aicg-sentinel --help
+npx aicg-sentinel scan-repo .
 ```
 
-Use only on your own projects and systems you have permission to inspect. Keep keys outside the package directory.
+Read `recognized` for the result and `verifiedLayers` for the supporting checks. For example, a new repository with no AICG files returns `recognized: false`, an empty list of verified layers and exit code 1. A recognized project returns exit code 0. The result describes the evidence in the scanned files. It cannot establish authorship on its own.
 
-## Architecture & Anti-Counterfeiting Layers
+Run `npx aicg-sentinel --help` to see the available commands. Use only on your own projects and systems you have permission to inspect. Keep keys outside the package directory.
 
-`aicg-sentinel` detects AICG usage and reconstructs owner attribution across **five orthogonal layers**, even when obvious tool names, comments, custom HTTP headers, or source files have been stripped:
+## What Sentinel checks
+
+Each check looks for different evidence. Which checks can succeed depends on the files and other inputs available.
 
 1. **Layer 1A — Governance State Cryptographic Anchors (`manifest.json`, `technical-standards.json`, `stack-profile.json`)**:
    Verifies 12-hex HMAC/SHA-256 revision tags (`baselineRevision`, `snapshotRevision`, `profileRevision`) bound to the 128-bit anchor words. Survives editing `generatedBy` or changing version strings.

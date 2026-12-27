@@ -1,8 +1,8 @@
 {
   "name": "aicg-sentinel",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "UNLICENSED",
-  "description": "Isolated multi-layer AICG provenance recognition, black-box API probing, minified bundle extraction, and bytecode forensics toolkit.",
+  "description": "Check a local repository or build artifact for AICG provenance and see which files and markers support each match.",
   "type": "module",
   "exports": "./src/index.mjs",
   "bin": {
@@ -26,5 +26,21 @@
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
-  }
+  },
+  "keywords": [
+    "aicg",
+    "ai-code-governance",
+    "provenance",
+    "code-provenance",
+    "source-code",
+    "repository-audit",
+    "software-supply-chain",
+    "build-artifacts",
+    "static-analysis",
+    "javascript",
+    "java",
+    "nodejs",
+    "cli"
+  ],
+  "homepage": "https://github.com/yumarea/aicg-sentinel#readme"
 }
